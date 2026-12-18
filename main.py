@@ -1,319 +1,306 @@
-"""Fastest maze shortest-path solver.
-
-The input file holds several grid mazes separated by one empty line.
-For each maze we print the number of moves in a shortest S->E path,
-or -1 when E is unreachable.
-
-Two exact searches are used, chosen per maze by wall density:
-
-* Sparse mazes (few walls): bucket A*.  With a Manhattan heuristic a
-  step either keeps f = g + h unchanged (moving toward E) or raises
-  it by 2 (moving away), so two stacks -- the current f bucket and
-  the f+2 bucket -- replace a heap.  Cells are packed into one int
-  (index, column, h) and neighbour codes are formed by adding a
-  precomputed delta.  In open or lightly walled grids this explores
-  only a narrow band of cells instead of the whole BFS ball.
-
-* Very dense mazes: bidirectional breadth-first search expanding
-  the smaller frontier a level at a time over a bytearray state
-  grid.  The grid keeps its newline at the end of each row as a wall
-  sentinel, and a wall row is padded above and below, so no bounds
-  checks are needed: a step off any edge lands on a wall byte.
-
-* A* first floods from E with a small cap: if E is shut in a tiny
-  region the answer is -1 at once instead of exploring S's whole
-  region.  And if A* has explored many cells, its f has risen far
-  above the Manhattan distance, and its frontier is wide -- the
-  signature of a wall barrier across a sparse grid, where the
-  search is flooding a whole region -- it gives up to a bitset BFS
-  (the whole frontier dilated one step at a time with big-integer
-  shifts), which floods regions far faster.  Narrow-frontier
-  searches (corridors, perfect mazes) never trigger that switch,
-  because bitset steps there would number in the tens of thousands.
-
-All searches are exact; the choice only affects speed.
-"""
-
 import os
 import sys
 
-# Translation table: '#' and '\n' become 3 (wall), everything else 0.
-_TABLE = bytearray(256)
-_TABLE[35] = 3
-_TABLE[10] = 3
-_TABLE = bytes(_TABLE)
+WALL = 35
+OPEN = 46
+MARK_A = 1
+MARK_B = 2
 
 
-def bibfs(data, stride, start, goal):
-    """Bidirectional BFS.  data is one maze block (rows joined by
-    newlines, no trailing newline); stride is width + 1."""
-    pad = b"\x03" * stride
-    vis = bytearray(pad)
-    vis += data.translate(_TABLE)
-    vis += pad
-    start += stride
-    goal += stride
-    vis[start] = 1
-    vis[goal] = 2
-    # Signed distance + 1: positive from S, negative from E.  Needed
-    # because the two frontiers advance at different rates, so a
-    # meeting cell's distance from the far side is not just that
-    # side's current depth.
-    dist = [0] * len(vis)
-    dist[start] = 1
-    dist[goal] = -1
+def bucket_astar(grid, stride, start, goal, goal_row, goal_col,
+                 manhattan, budget):
+    """A* with Manhattan heuristic and no heap.
+
+    Every step changes g+h by 0 (stepping toward E) or +2 (stepping
+    away), so the priority queue is just two stacks: the current
+    f-bucket and the next one.  Popping the current bucket last-in
+    first-out dives along an optimal-f plateau straight at E on
+    open ground instead of widening over every equal-length route.
+    A node first reached by a detour can still be improved later,
+    so the best g per cell is kept and stale entries are skipped.
+
+    Returns the exact distance, -1 if E's side is unreachable, or
+    None to give up: when f climbs far past the Manhattan distance
+    the route is a long detour (serpentine, perfect maze, barrier
+    with a far door) or there is no route and the whole component
+    is being swept, and bidirectional BFS handles those cheaper
+    per cell.  Giving up is clean because the grid is untouched
+    apart from the two endpoint marks, which the caller overwrites.
+    """
+    grid[start] = MARK_A
+    grid[goal] = MARK_B
+    best_g = [1073741824] * len(grid)
+    best_g[start] = 0
+    cur = [start << 20]
+    nxt = []
+    f_value = manhattan
+    f_limit = manhattan + 96
+    pops = 0
+    min_h = manhattan
+    last_progress = 0
+    while cur:
+        if f_value > f_limit:
+            return None
+        cur_push = cur.append
+        nxt_push = nxt.append
+        while cur:
+            entry = cur.pop()
+            cell = entry >> 20
+            g = entry & 1048575
+            if g != best_g[cell]:
+                continue
+            pops += 1
+            h_now = f_value - g
+            if h_now < min_h:
+                min_h = h_now
+                last_progress = pops
+            elif (pops - last_progress > budget and min_h > 32
+                    and f_value <= manhattan + 16):
+                # A long plateau sweep with no cell getting closer
+                # to E: a barrier such as a closed rectangle.  A
+                # guided detour (looped maze, twisted walls) keeps
+                # lowering min_h or climbing f, so it never
+                # triggers this; exhaustive ground hits f_limit.
+                return None
+            ng = g + 1
+            row, col = divmod(cell, stride)
+            d_row = goal_row - row
+            d_col = goal_col - col
+
+            # Away neighbours first (they land in the next bucket),
+            # toward neighbours last so they pop first.
+            nb = cell - 1
+            mark = grid[nb]
+            if mark == OPEN:
+                if ng < best_g[nb]:
+                    best_g[nb] = ng
+                    if d_col < 0:
+                        cur_push((nb << 20) | ng)
+                    else:
+                        nxt_push((nb << 20) | ng)
+            elif mark == MARK_B:
+                return ng
+            nb = cell + 1
+            mark = grid[nb]
+            if mark == OPEN:
+                if ng < best_g[nb]:
+                    best_g[nb] = ng
+                    if d_col > 0:
+                        cur_push((nb << 20) | ng)
+                    else:
+                        nxt_push((nb << 20) | ng)
+            elif mark == MARK_B:
+                return ng
+            nb = cell - stride
+            mark = grid[nb]
+            if mark == OPEN:
+                if ng < best_g[nb]:
+                    best_g[nb] = ng
+                    if d_row < 0:
+                        cur_push((nb << 20) | ng)
+                    else:
+                        nxt_push((nb << 20) | ng)
+            elif mark == MARK_B:
+                return ng
+            nb = cell + stride
+            mark = grid[nb]
+            if mark == OPEN:
+                if ng < best_g[nb]:
+                    best_g[nb] = ng
+                    if d_row > 0:
+                        cur_push((nb << 20) | ng)
+                    else:
+                        nxt_push((nb << 20) | ng)
+            elif mark == MARK_B:
+                return ng
+        cur, nxt = nxt, []
+        f_value += 2
+    return -1
+
+
+def expand_level(grid, stride, front, mark, other, dist, other_dist, depth):
+    """Grow one BFS level; return (next_frontier, best_meeting_total).
+
+    best_meeting_total is -1 when this level touches no cell of the
+    other side.  Neighbour steps are unrolled: building a tuple of
+    the four neighbours per cell costs more than the checks.
+    """
+    nxt = []
+    append = nxt.append
+    best = -1
+    for cell in front:
+        nb = cell - 1
+        seen = grid[nb]
+        if seen == OPEN:
+            grid[nb] = mark
+            dist[nb] = depth
+            append(nb)
+        elif seen == other:
+            total = depth + other_dist[nb]
+            if best < 0 or total < best:
+                best = total
+        nb = cell + 1
+        seen = grid[nb]
+        if seen == OPEN:
+            grid[nb] = mark
+            dist[nb] = depth
+            append(nb)
+        elif seen == other:
+            total = depth + other_dist[nb]
+            if best < 0 or total < best:
+                best = total
+        nb = cell - stride
+        seen = grid[nb]
+        if seen == OPEN:
+            grid[nb] = mark
+            dist[nb] = depth
+            append(nb)
+        elif seen == other:
+            total = depth + other_dist[nb]
+            if best < 0 or total < best:
+                best = total
+        nb = cell + stride
+        seen = grid[nb]
+        if seen == OPEN:
+            grid[nb] = mark
+            dist[nb] = depth
+            append(nb)
+        elif seen == other:
+            total = depth + other_dist[nb]
+            if best < 0 or total < best:
+                best = total
+    return nxt, best
+
+
+def expand_narrow(grid, stride, front, mark, other, dist, other_dist,
+                  depth, other_len):
+    """Expand levels while the frontier stays narrow.
+
+    Corridors and perfect mazes have frontiers of a handful of cells
+    for tens of thousands of levels; a call and a fresh list per
+    level would cost more than the cells.  Keep going while this
+    side is still the smaller frontier, up to a bounded chunk, and
+    stop the moment a level meets the other side (that level is
+    finished, so its best meeting total is exact).
+    """
+    chunk_cells = 0
+    while True:
+        depth += 1
+        front, best = expand_level(grid, stride, front, mark, other,
+                                   dist, other_dist, depth)
+        chunk_cells += len(front)
+        if best >= 0 or not front or chunk_cells > 4096:
+            return front, best, depth
+        if len(front) > 64 or len(front) > other_len:
+            return front, best, depth
+
+
+def solve_one(chunk):
+    """Shortest S->E moves for one maze given as bytes with LF row ends."""
+    nl = chunk.find(b"\n")
+    cols = len(chunk) if nl < 0 else nl
+    stride = cols + 1
+    s_at = chunk.find(b"S")
+    e_at = chunk.find(b"E")
+    s_row, s_col = divmod(s_at, stride)
+    e_row, e_col = divmod(e_at, stride)
+    manhattan = abs(s_row - e_row) + abs(s_col - e_col)
+    if manhattan == 1:
+        return 1
+    walls = chunk.count(b"#")
+    if walls == 0:
+        return manhattan
+    if s_row == e_row:
+        lo, hi = (s_at, e_at) if s_at < e_at else (e_at, s_at)
+        if b"#" not in chunk[lo:hi]:
+            return manhattan
+    elif s_col == e_col:
+        lo, hi = (s_at, e_at) if s_at < e_at else (e_at, s_at)
+        if b"#" not in chunk[lo:hi:stride]:
+            return manhattan
+
+    # Pad with a wall row above and below.  The LF at each row end acts as
+    # the right-hand sentinel, and the previous row's LF (or the top pad)
+    # blocks a step left off column 0, so neighbour steps need no bounds
+    # tests and can never wrap to another row.
+    pad = b"#" * stride
+    grid = bytearray(pad)
+    grid += chunk
+    grid += b"\n"
+    grid += pad
+    start = s_at + stride
+    goal = e_at + stride
+
+    # Try the guided search first: on open, sparse, roomed, latticed
+    # and looped ground it dives down a narrow band (or straight to
+    # E) and touches a small share of the cells.  It gives up on
+    # long-detour and exhaustive ground (see bucket_astar), where
+    # the bidirectional search below is cheaper per cell; the
+    # stall budget bounds what a give-up can waste on barrier and
+    # exhaustive ground, where no cell gets closer to E.
+    rows = (len(chunk) + 1) // stride
+    if walls * 5 <= rows * cols * 2:
+        # Dense ground (perfect mazes, barely-looped mazes, mostly
+        # walls) goes straight to bidirectional BFS below.
+        budget = rows * cols // 16 + 4000
+        answer = bucket_astar(grid, stride, start, goal, e_row + 1,
+                              e_col, manhattan, budget)
+        if answer is not None:
+            return answer
+    grid[start] = MARK_A
+    grid[goal] = MARK_B
+
+    size = len(grid)
+    dist_a = [-1] * size
+    dist_b = [-1] * size
+    dist_a[start] = 0
+    dist_b[goal] = 0
     front_a = [start]
     front_b = [goal]
     depth_a = 0
     depth_b = 0
+
+    # Bidirectional breadth-first search, one whole level at a time,
+    # always growing the smaller frontier (the shallower side on a
+    # tie, so a corridor is met in the middle instead of one side
+    # walking the whole way).  A meeting edge found while growing a
+    # level is only trusted once that level is finished, and the
+    # cheapest such edge in the level wins.  A side whose frontier
+    # dies has exhausted its component: no path exists.
     while front_a and front_b:
-        if len(front_a) <= len(front_b):
-            depth_a += 1
-            nxt = []
-            append = nxt.append
-            best = -1
-            for x in front_a:
-                for n in (x - 1, x + 1, x - stride, x + stride):
-                    v = vis[n]
-                    if v == 0:
-                        vis[n] = 1
-                        dist[n] = depth_a + 1
-                        append(n)
-                    elif v == 2:
-                        cand = depth_a - dist[n] - 1
-                        if best < 0 or cand < best:
-                            best = cand
-            if best >= 0:
-                return best
-            front_a = nxt
+        if len(front_a) < len(front_b) or (
+                len(front_a) == len(front_b) and depth_a <= depth_b):
+            front_a, best, depth_a = expand_narrow(
+                grid, stride, front_a, MARK_A, MARK_B, dist_a, dist_b,
+                depth_a, len(front_b))
         else:
-            depth_b += 1
-            nxt = []
-            append = nxt.append
-            best = -1
-            for x in front_b:
-                for n in (x - 1, x + 1, x - stride, x + stride):
-                    v = vis[n]
-                    if v == 0:
-                        vis[n] = 2
-                        dist[n] = -depth_b - 1
-                        append(n)
-                    elif v == 1:
-                        cand = depth_b + dist[n] - 1
-                        if best < 0 or cand < best:
-                            best = cand
-            if best >= 0:
-                return best
-            front_b = nxt
+            front_b, best, depth_b = expand_narrow(
+                grid, stride, front_b, MARK_B, MARK_A, dist_b, dist_a,
+                depth_b, len(front_a))
+        if best >= 0:
+            return best
     return -1
-
-
-def astar(data, stride, start, goal, width):
-    """Bucket A* with Manhattan heuristic; see module docstring.
-
-    State bytes: 0 unseen, 1 queued in the f+2 bucket, 2 queued in
-    the current bucket, 3 wall, 4 closed.  A cell first reached by a
-    move away from E (f+2) may still be reached in the same round by
-    a move toward E (f), so state 1 cells can be promoted to the
-    current bucket; the stale entry is skipped via state 4.
-    """
-    pad = b"\x03" * stride
-    state = bytearray(pad)
-    state += data.translate(_TABLE)
-    state += pad
-    start += stride
-    goal += stride
-    # Capped flood from E: a tiny enclosed E region means -1.
-    state[goal] = 5
-    stack = [goal]
-    i = 0
-    while i < len(stack) and len(stack) <= 1500:
-        x = stack[i]
-        i += 1
-        for n in (x - 1, x + 1, x - stride, x + stride):
-            if state[n] == 0:
-                state[n] = 5
-                stack.append(n)
-    if i == len(stack) and state[start] != 5:
-        return -1
-    for n in stack:
-        state[n] = 0
-    goal_row, goal_col = divmod(goal, stride)
-    start_row, start_col = divmod(start, stride)
-    h0 = abs(goal_row - start_row) + abs(goal_col - start_col)
-    # Row thresholds: x < top  <=>  row(x) < goal_row, etc.
-    top = goal_row * stride
-    bottom = top + stride
-    # Packed code: index << 24 | column << 12 | h.  Column <= 1999
-    # and h <= 3998, so both fit in 12 bits.  Neighbour deltas:
-    d_left = -(1 << 24) - (1 << 12)
-    d_right = (1 << 24) + (1 << 12)
-    d_up = -(stride << 24)
-    d_down = stride << 24
-    cur = [(start << 24) | (start_col << 12) | h0]
-    nxt = []
-    f = h0
-    explored = 0
-    budget = 20 * h0
-    if budget < 24576:
-        budget = 24576
-    while cur or nxt:
-        cur_append = cur.append
-        nxt_append = nxt.append
-        while cur:
-            code = cur.pop()
-            x = code >> 24
-            if state[x] == 4:
-                continue
-            state[x] = 4
-            explored += 1
-            if (
-                explored & 8191 == 0
-                and explored > budget
-                and len(nxt) > 4096
-            ):
-                # Barrier signature: far more cells explored than
-                # the Manhattan distance suggests, with a wide
-                # frontier -- the search is flooding a region
-                # behind a wall.  Hand over to bitset BFS by
-                # returning None.  Corridors and perfect mazes
-                # keep a narrow frontier and never trigger this.
-                return None
-            if x == goal:
-                return f
-            col = (code >> 12) & 4095
-            # Horizontal neighbours.  Away moves go to the f+2
-            # bucket, toward moves stay in the current bucket and
-            # are pushed last so the stack dives toward E first.
-            if col > goal_col:
-                n = x + 1
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_right + 1)
-                n = x - 1
-                v = state[n]
-                if v < 2:
-                    state[n] = 2
-                    cur_append(code + d_left - 1)
-            elif col < goal_col:
-                n = x - 1
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_left + 1)
-                n = x + 1
-                v = state[n]
-                if v < 2:
-                    state[n] = 2
-                    cur_append(code + d_right - 1)
-            else:
-                n = x + 1
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_right + 1)
-                n = x - 1
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_left + 1)
-            # Vertical neighbours, same scheme.
-            if x >= bottom:
-                n = x + stride
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_down + 1)
-                n = x - stride
-                v = state[n]
-                if v < 2:
-                    state[n] = 2
-                    cur_append(code + d_up - 1)
-            elif x < top:
-                n = x - stride
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_up + 1)
-                n = x + stride
-                v = state[n]
-                if v < 2:
-                    state[n] = 2
-                    cur_append(code + d_down - 1)
-            else:
-                n = x + stride
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_down + 1)
-                n = x - stride
-                if state[n] == 0:
-                    state[n] = 1
-                    nxt_append(code + d_up + 1)
-        cur, nxt = nxt, []
-        f += 2
-    return -1
-
-
-_BITS = bytes(49 if i in b".SE" else 48 for i in range(256))
-
-
-def bitset(data, stride, start, goal):
-    """Breadth-first search dilating a big-integer frontier.
-
-    Bit i of the integer is cell i of the block (the newline at each
-    row end is a 0 bit, so a step right off a row lands on it and
-    dies instead of wrapping).  One dilation is four shifts and an
-    AND with the still-unvisited open cells.
-    """
-    open_cells = int(data.translate(_BITS)[::-1], 2)
-    unvisited = open_cells ^ (1 << start)
-    frontier = 1 << start
-    target = 1 << goal
-    depth = 0
-    while frontier:
-        depth += 1
-        frontier = (
-            (frontier << 1)
-            | (frontier >> 1)
-            | (frontier << stride)
-            | (frontier >> stride)
-        ) & unvisited
-        if frontier & target:
-            return depth
-        unvisited ^= frontier
-    return -1
-
-
-def solve_block(data):
-    """Answer for one maze block (no trailing newline)."""
-    nl = data.find(b"\n")
-    width = len(data) if nl < 0 else nl
-    stride = width + 1
-    start = data.find(b"S")
-    goal = data.find(b"E")
-    cells = (len(data) + 1) // stride * width
-    # A* unless the maze is very dense, where bidirectional BFS's
-    # smaller-frontier expansion wins.  The wall count is one C scan.
-    if cells > 400 and data.count(b"#") * 20 < cells * 11:
-        answer = astar(data, stride, start, goal, width)
-        if answer is None:
-            return bitset(data, stride, start, goal)
-        return answer
-    return bibfs(data, stride, start, goal)
 
 
 def main():
-    if len(sys.argv) > 2:
-        in_path, out_path = sys.argv[1], sys.argv[2]
+    argv = sys.argv
+    if len(argv) > 2:
+        in_path, out_path = argv[1], argv[2]
     else:
-        name = os.listdir("/input")[0]
-        in_path = "/input/" + name
-        out_path = "/output/" + name[:-3] + ".out"
+        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        name = os.listdir(in_dir)[0]
+        in_path = os.path.join(in_dir, name)
+        base = name[:-3] if name.endswith(".in") else name
+        out_path = os.path.join(out_dir, base + ".out")
     with open(in_path, "rb") as fh:
-        raw = fh.read()
-    answers = []
-    for block in raw.split(b"\n\n"):
-        if block.endswith(b"\n"):
-            block = block[:-1]
-        if block:
-            answers.append(str(solve_block(block)))
-    with open(out_path, "wb") as fh:
-        fh.write(("\n".join(answers) + "\n").encode())
+        data = fh.read()
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    answers = [str(solve_one(chunk)) for chunk in data.split(b"\n\n")]
+    with open(out_path, "w") as fh:
+        fh.write("\n".join(answers))
+        fh.write("\n")
 
 
 if __name__ == "__main__":
